@@ -27,6 +27,8 @@ class IbkrDataStream:
         
         # Qualify the contract, request market data, and the default update handler
         self._ticker = await IbkrDataStore.req_market_data_stream(self.contract)
+        if self._ticker is None:
+            raise ValueError(f"Cannot start data stream: IB does not recognise contract {self.contract}")
         self._ticker.updateEvent += self._on_update
 
         # Add a custom update handler if provided

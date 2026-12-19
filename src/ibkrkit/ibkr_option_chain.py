@@ -39,7 +39,15 @@ class IbkrOptionChain:
         async def _update_loop():
             while True:
                 if self.started:
-                    await self._update_chain()
+                    # A failed refresh must not end the loop: an exception here
+                    # would kill this background task silently, and the chain
+                    # would stop updating for the rest of the day. Log it and
+                    # try again at the next interval instead.
+                    try:
+                        await self._update_chain()
+                    except Exception as e:
+                        log(LogTag.WARN, f"Option chain update for {self.contract.symbol} failed, retrying "
+                                         f"in {self.update_chain_interval}s: {type(e).__name__}: {e}")
                     await asyncio.sleep(self.update_chain_interval)
         asyncio.create_task(_update_loop())
         self.started = True
@@ -66,6 +74,8 @@ class IbkrOptionChain:
         
         # Get last price of underlying in order to filter the options by strike distance
         underlying_ticker = await IbkrDataStore.req_market_data_snapshot(self.contract)
+        if underlying_ticker is None:
+            raise ValueError(f"Cannot build option chain: IB does not recognise underlying {self.contract}")
         underlying_last = underlying_ticker.last
         
         # Filter the options chain based on max strike distance
@@ -90,6 +100,12 @@ class IbkrOptionChain:
         # well-filtered chains using the max_strike_dist and max_dte parameters
         rights = ['P', 'C']
         updated_count = 0
+        # IB lists one set of strikes per trading class, shared by all of that
+        # class's expirations, so pairing every strike with every expiration
+        # can produce contracts that do not exist (e.g. a strike listed for
+        # next month's Monday options but not yet for this week's). These are
+        # skipped rather than treated as errors, and counted per expiration.
+        skipped: dict[str, int] = {}
         total_options = len(self._chain_flat) * 2
         progress_msg = f"Requesting market data for {self.contract.symbol} options..."
 
@@ -123,15 +139,34 @@ class IbkrOptionChain:
                     multiplier=opt['multiplier'],
                     tradingClass=opt['tradingClass'],
                 )
-                await self._fetch_option_ticker(contract)
+                if not await self._fetch_option_ticker(contract):
+                    expiration = contract.lastTradeDateOrContractMonth
+                    skipped[expiration] = skipped.get(expiration, 0) + 1
 
         log(LogTag.INFO, f"Option chain updated for {self.contract.symbol}; added {updated_count} contracts.")
+        if skipped:
+            log(LogTag.WARN,
+                f"Skipped {sum(skipped.values())} {self.contract.symbol} option contracts that IB did not "
+                f"recognise or did not return data for in time: "
+                + ", ".join(f"{exp}: {n}" for exp, n in sorted(skipped.items())))
         
         
-    async def _fetch_option_ticker(self, contract: Contract) -> None:
-        async with asyncio.timeout(15):
-            ticker = await IbkrDataStore.req_market_data_stream(contract)
-            self._contract_tickers[(contract.lastTradeDateOrContractMonth, contract.strike, contract.right.lower())] = ticker
+    async def _fetch_option_ticker(self, contract: Contract) -> bool:
+        """
+        Start streaming one option and add it to the chain. Returns False, and
+        leaves it out of the chain, if IB does not recognise the contract or
+        does not answer within 15 seconds. Previously either case raised, and
+        one missing strike was enough to crash the whole strategy.
+        """
+        try:
+            async with asyncio.timeout(15):
+                ticker = await IbkrDataStore.req_market_data_stream(contract)
+        except TimeoutError:
+            return False
+        if ticker is None:
+            return False
+        self._contract_tickers[(contract.lastTradeDateOrContractMonth, contract.strike, contract.right.lower())] = ticker
+        return True
         
 
     def get(self, option: Contract, name: str) -> Ticker | None:
