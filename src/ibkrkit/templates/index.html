@@ -83,6 +83,25 @@
         }
 
         /* LWC color utility classes */
+        /* Strategy panel (see IbkrWebapp.set_strategy_panel) */
+        .strategy-strip { border-bottom: 1px solid var(--bs-border-color); }
+        .strategy-strip:empty { display: none; }
+        /* One row; scrolls sideways when the chips don't fit (e.g. on phones) */
+        .strategy-strip { overflow-x: auto; scrollbar-width: none; -webkit-overflow-scrolling: touch; }
+        .strategy-strip::-webkit-scrollbar { display: none; }
+        .strategy-strip .chip { flex: 0 0 auto; }
+        .chip { display: inline-flex; gap: 0.35rem; align-items: baseline; padding: 0.15rem 0.55rem;
+                border: 1px solid var(--bs-border-color); border-radius: 1rem; font-size: 0.85rem; white-space: nowrap; }
+        .chip .chip-label { color: var(--bs-secondary-color); }
+        .chip .chip-value { font-weight: 600; font-variant-numeric: tabular-nums; }
+        .tone-good { color: var(--lwc-up-color) !important; }
+        .tone-warn { color: var(--bs-warning) !important; }
+        .tone-bad { color: var(--lwc-down-color) !important; }
+        .tone-neutral { color: var(--bs-body-color); }
+        .tone-dot { display: inline-block; width: 0.6rem; height: 0.6rem; border-radius: 50%; background: currentColor; }
+        .strategy-card td { padding: 0.2rem 0.5rem; font-variant-numeric: tabular-nums; }
+        .strategy-card summary { cursor: pointer; font-size: 0.8rem; padding: 0.25rem 0.5rem; color: var(--bs-secondary-color); }
+        .greeks-line { white-space: normal; font-size: 0.72rem; color: var(--bs-secondary-color); font-variant-numeric: tabular-nums; }
         .text-lwc-up { color: var(--lwc-up-color) !important; }
         .text-lwc-down { color: var(--lwc-down-color) !important; }
 
@@ -112,6 +131,8 @@
                 <span id="status-badge" class="badge fs-6 {% if state == 'Connected' %}badge-lwc-up{% elif state == 'Reconnecting' %}bg-warning text-dark{% else %}badge-lwc-down{% endif %} my-auto text-uppercase">{{ state }}</span>
             </div>
         </header>
+        <!-- Strategy header chips (filled by renderStrategyPanel) -->
+        <div id="strategy-strip" class="strategy-strip px-3 py-2 d-flex flex-nowrap gap-2"></div>
 
         <!-- Main Content Row -->
         <div class="row g-0 flex-grow-1 main-content">
@@ -137,6 +158,8 @@
 
             <!-- Data Section: 1/3 width on lg+, 1/2 width on md, full width on mobile -->
             <div class="col-12 col-md-6 col-lg-4 p-3 data-section">
+
+                <div id="strategy-cards"></div>
 
                 <h5 class="mb-3">Positions</h5>
                 <div id="positions-container" class="card overflow-hidden mb-3 overflow-x-auto">
@@ -170,6 +193,24 @@
                             {% endif %}
                         </tbody>
                     </table>
+                </div>
+
+                <div id="portfolio-greeks-section" hidden>
+                    <h5>Portfolio Greeks</h5>
+                    <div class="card overflow-hidden mb-3 overflow-x-auto">
+                        <table class="table mb-0 text-nowrap">
+                            <thead>
+                                <tr>
+                                    <th class="py-1 bg-light-subtle text-secondary text-left text-uppercase">Underlying</th>
+                                    <th class="py-1 bg-light-subtle text-secondary text-end text-uppercase" title="Dollars per 1 point move in the underlying">Δ $/pt</th>
+                                    <th class="py-1 bg-light-subtle text-secondary text-end text-uppercase" title="Change in Δ $/pt per 1 point move">Γ</th>
+                                    <th class="py-1 bg-light-subtle text-secondary text-end text-uppercase" title="Dollars per day">Θ $/day</th>
+                                    <th class="py-1 bg-light-subtle text-secondary text-end text-uppercase" title="Dollars per 1 point of implied volatility">Vega $</th>
+                                </tr>
+                            </thead>
+                            <tbody id="portfolio-greeks-body"></tbody>
+                        </table>
+                    </div>
                 </div>
 
                 <h5 class="mb-3">Open Orders</h5>
@@ -362,6 +403,7 @@
     let currentChartIsUnderlying = false;
     let chartContractsCache = [];
     let breakEvenLines = [];  // Track price lines for removal when switching contracts
+    let inViewPrices = [];  // Prices of lines marked in_view: the price axis always includes them
     let lastDisplayedPrice = null;  // Track previous price for flash animation
     let dayStartPrice = null;  // Track the first bar's open price for percentage calculation
     let previousOrderBidAsks = {};  // Track previous bid/ask values for flash animation (keyed by order index)
@@ -404,6 +446,19 @@
             borderDownColor: lwcDownColor,
             wickUpColor: lwcUpColor,
             wickDownColor: lwcDownColor,
+            // Price lines don't widen the price axis by themselves; stretch it
+            // to include the lines marked in_view (e.g. a short strike).
+            autoscaleInfoProvider: (original) => {
+                const res = original();
+                if (!res || !res.priceRange || inViewPrices.length === 0) return res;
+                return {
+                    ...res,
+                    priceRange: {
+                        minValue: Math.min(res.priceRange.minValue, ...inViewPrices),
+                        maxValue: Math.max(res.priceRange.maxValue, ...inViewPrices),
+                    },
+                };
+            },
         });
 
         // Add volume histogram series with its own price scale
@@ -412,6 +467,11 @@
                 type: 'volume',
             },
             priceScaleId: 'volume',
+        });
+
+        // Keep candles and price lines above the volume bars (bottom 20%)
+        mainSeries.priceScale().applyOptions({
+            scaleMargins: { top: 0.08, bottom: 0.24 },
         });
 
         // Configure the volume price scale (on the left, smaller)
@@ -534,6 +594,7 @@
             }
         });
         breakEvenLines = [];
+        inViewPrices = [];
     }
 
     async function loadBreakEvens(conId) {
@@ -544,7 +605,8 @@
         }
 
         try {
-            const response = await fetch(`/breakevens/${conId}`);
+            // Breakevens plus any lines the strategy draws (strikes, ranges, ...)
+            const response = await fetch(`/price_lines/${conId}`);
             const data = await response.json();
             console.log('[Chart] Received', data ? data.length : 0, 'breakevens for conId', conId);
 
@@ -556,13 +618,16 @@
                 data.forEach(be => {
                     const line = mainSeries.createPriceLine({
                         price: be.price,
-                        color: '#2196F3',  // Blue
+                        color: be.color || '#2196F3',  // breakevens are blue
                         lineWidth: 1,
-                        lineStyle: LightweightCharts.LineStyle.Solid,
+                        lineStyle: be.style === 'dashed' ? LightweightCharts.LineStyle.Dashed
+                                 : be.style === 'dotted' ? LightweightCharts.LineStyle.Dotted
+                                 : LightweightCharts.LineStyle.Solid,
                         axisLabelVisible: true,
                         title: be.label,
                     });
                     breakEvenLines.push(line);
+                    if (be.in_view) inViewPrices.push(be.price);
                 });
             }
         } catch (error) {
@@ -669,6 +734,101 @@
         }
     }
 
+    // ---- Strategy panel and greeks -------------------------------------------
+
+    function esc(value) {
+        return String(value ?? '').replace(/[&<>"']/g, c => ({
+            '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+        })[c]);
+    }
+
+    function toneClass(tone) {
+        return ['good', 'warn', 'bad', 'neutral'].includes(tone) ? `tone-${tone}` : 'tone-neutral';
+    }
+
+    function fmtNum(v, digits) {
+        return (v === null || v === undefined) ? '--' : Number(v).toFixed(digits);
+    }
+
+    function fmtUsd(v, digits = 0) {
+        if (v === null || v === undefined) return '--';
+        const sign = v < 0 ? '−' : '';
+        return sign + '$' + Math.abs(v).toLocaleString('en-US', {
+            minimumFractionDigits: digits, maximumFractionDigits: digits
+        });
+    }
+
+    function greeksLine(g) {
+        if (!g) return '';
+        const iv = g.iv === null ? '--' : (g.iv * 100).toFixed(1) + '%';
+        // Non-breaking space inside each item, so the line wraps only between items
+        const items = [['Δ', fmtNum(g.delta, 3)], ['Γ', fmtNum(g.gamma, 4)], ['Θ', fmtNum(g.theta, 2)],
+                       ['V', fmtNum(g.vega, 2)], ['IV', iv]];
+        return `<div class="greeks-line">${items.map(([k, v]) => `${k}\u00a0${v}`).join(' · ')}</div>`;
+    }
+
+    function renderStrategyPanel(panel) {
+        const strip = document.getElementById('strategy-strip');
+        const cardsEl = document.getElementById('strategy-cards');
+        if (!panel) {
+            strip.innerHTML = '';
+            cardsEl.innerHTML = '';
+            return;
+        }
+        if (panel.error) {
+            strip.innerHTML = `<span class="chip tone-bad">${esc(panel.error)}</span>`;
+            return;
+        }
+
+        strip.innerHTML = (panel.header || []).map(c =>
+            `<span class="chip" title="${esc(c.title)}"><span class="chip-label">${esc(c.label)}</span>` +
+            `<span class="chip-value ${toneClass(c.tone)}">${esc(c.value)}</span></span>`
+        ).join('');
+
+        // Re-rendering replaces the cards every update; keep open details open.
+        const open = new Set([...cardsEl.querySelectorAll('details[open]')].map(d => d.dataset.card));
+        cardsEl.innerHTML = (panel.cards || []).map(card => {
+            const rows = (card.rows || []).map(([label, value, tone]) =>
+                `<tr><td class="text-secondary">${esc(label)}</td>` +
+                `<td class="text-end fw-semibold ${toneClass(tone)}">${esc(value)}</td></tr>`
+            ).join('');
+            let detail = '';
+            if (card.detail && card.detail.rows && card.detail.rows.length) {
+                const head = card.detail.columns.map((c, i) =>
+                    `<th class="py-1 bg-light-subtle text-secondary ${i ? 'text-end' : ''}">${esc(c)}</th>`).join('');
+                const body = card.detail.rows.map(r => '<tr>' + r.map((v, i) =>
+                    `<td class="${i ? 'text-end' : ''}">${esc(v)}</td>`).join('') + '</tr>').join('');
+                const isOpen = open.has(String(card.id)) ? 'open' : '';
+                detail = `<details data-card="${esc(card.id)}" ${isOpen}><summary>Legs</summary>` +
+                         `<table class="table table-sm mb-0 text-nowrap"><thead><tr>${head}</tr></thead>` +
+                         `<tbody>${body}</tbody></table></details>`;
+            }
+            return `<div class="card strategy-card overflow-hidden mb-3">` +
+                   `<div class="card-header py-1 d-flex align-items-center gap-2">` +
+                   `<span class="tone-dot ${toneClass(card.tone)}"></span><span class="fw-semibold">${esc(card.title)}</span></div>` +
+                   `<table class="table mb-0 text-nowrap"><tbody>${rows}</tbody></table>${detail}</div>`;
+        }).join('');
+    }
+
+    function renderPortfolioGreeks(rows) {
+        const section = document.getElementById('portfolio-greeks-section');
+        const tbody = document.getElementById('portfolio-greeks-body');
+        if (!rows || rows.length === 0) {
+            section.hidden = true;
+            return;
+        }
+        section.hidden = false;
+        tbody.innerHTML = rows.map((r, i) => {
+            const b = i === rows.length - 1 ? 'border-bottom-0' : '';
+            const partial = r.missing ? ` <span class="text-warning" title="${r.missing} of ${r.legs} legs have no greeks yet">*</span>` : '';
+            return `<tr><td class="${b}">${esc(r.symbol)}${partial}</td>` +
+                   `<td class="text-end ${b}">${fmtUsd(r.delta)}</td>` +
+                   `<td class="text-end ${b}">${fmtUsd(r.gamma, 2)}</td>` +
+                   `<td class="text-end ${b} ${r.theta >= 0 ? 'tone-good' : 'tone-bad'}">${fmtUsd(r.theta)}</td>` +
+                   `<td class="text-end ${b}">${fmtUsd(r.vega)}</td></tr>`;
+        }).join('');
+    }
+
     function renderPositions(positions) {
         const tbody = document.getElementById('positions-body');
         if (!positions || positions.length === 0) {
@@ -685,7 +845,7 @@
             html += `<tr>
                 <td class="text-end ${borderClass}" style="width: 0px"><span class="badge bg-secondary">${posType}</span></td>
                 <td class="text-end ${borderClass}" style="width: 0px">${Math.abs(pos.quantity)}</td>
-                <td class="text-left ${borderClass}" style="width: 50%">${pos.description}</td>
+                <td class="text-left ${borderClass}" style="width: 50%">${pos.description}${greeksLine(pos.greeks)}</td>
                 <td class="text-center text-nowrap ${borderClass}">${Math.abs(pos.avg_cost).toFixed(2)} ${crDb}</td>
                 <td class="text-end ${borderClass}"><span class="${pnlClass} fw-bold text-uppercase">$${Math.abs(pos.pnl).toFixed(2)}</span></td>
             </tr>`;
@@ -873,7 +1033,9 @@
         const data = JSON.parse(event.data);
         updateStatus(data.state);
         renderAccountSummary(data.account_summary);
+        renderStrategyPanel(data.strategy_panel);
         renderPositions(data.positions);
+        renderPortfolioGreeks(data.portfolio_greeks);
         renderOrders(data.orders);
         renderTrades(data.trades);
         renderConsoleLogs(data.console_logs);

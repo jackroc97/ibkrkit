@@ -10,8 +10,10 @@ Architecture:
 """
 
 import asyncio
+import inspect
 import io
 import json
+import math
 import re
 import sys
 import threading
@@ -25,6 +27,27 @@ from flask import Flask, render_template, Response, jsonify
 
 from ib_async import IB, Option, FuturesOption, Future, Bag, Contract, ContractDetails
 from .log import log, LogTag
+
+
+def _finite(x) -> float | None:
+    """A float for JSON, or None for missing values. IB reports missing
+    numbers as NaN, which json.dumps writes as bare NaN and browsers reject."""
+    try:
+        v = float(x)
+    except (TypeError, ValueError):
+        return None
+    return v if math.isfinite(v) else None
+
+
+def _json_safe(obj):
+    """Replace NaN/inf anywhere in a JSON-like structure with None."""
+    if isinstance(obj, float):
+        return obj if math.isfinite(obj) else None
+    if isinstance(obj, dict):
+        return {k: _json_safe(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_json_safe(v) for v in obj]
+    return obj
 
 
 _ANSI_CURSOR_UP = re.compile(r'\x1b\[\d+A')
@@ -82,12 +105,15 @@ class WebappDataStore:
     _trades: list[dict] = field(default_factory=list)
     _chart_contracts: list[dict] = field(default_factory=list)
     _account_summary: dict = field(default_factory=dict)
+    _portfolio_greeks: list[dict] = field(default_factory=list)
+    _strategy_panel: dict | None = None
     _last_updated: str = ""
     _console_logs: deque = field(default_factory=lambda: deque(maxlen=100))
     _console_lock: threading.Lock = field(default_factory=threading.Lock)
 
     def update(self, state: str, positions: list, orders: list,
-               trades: list, chart_contracts: list, account_summary: dict = None) -> None:
+               trades: list, chart_contracts: list, account_summary: dict = None,
+               portfolio_greeks: list = None, strategy_panel: dict = None) -> None:
         """Update all data atomically (called from main event loop)."""
         with self._lock:
             self._state = state
@@ -96,6 +122,8 @@ class WebappDataStore:
             self._trades = trades
             self._chart_contracts = chart_contracts
             self._account_summary = account_summary or {}
+            self._portfolio_greeks = portfolio_greeks or []
+            self._strategy_panel = strategy_panel
             self._last_updated = datetime.now().strftime("%H:%M:%S")
 
     def update_state(self, state: str) -> None:
@@ -115,6 +143,8 @@ class WebappDataStore:
                 "trades": list(self._trades),
                 "chart_contracts": list(self._chart_contracts),
                 "account_summary": dict(self._account_summary),
+                "portfolio_greeks": list(self._portfolio_greeks),
+                "strategy_panel": self._strategy_panel,
                 "last_updated": self._last_updated,
                 "console_logs": console_logs,
             }
@@ -172,6 +202,15 @@ class IbkrWebapp:
         # Breakeven data for chart price lines (thread-safe access required)
         self._breakevens: dict[int, list[dict]] = {}  # underlying conId -> list of breakeven info
 
+        # Strategy-supplied panel (see set_strategy_panel) and its chart price
+        # lines, resolved to the underlying they are drawn on (under _bar_data_lock)
+        self._strategy_panel_provider = None
+        self._strategy_lines: dict[int, list[dict]] = {}  # underlying conId -> lines
+
+        # Option conId -> its qualified underlying. Contract details don't
+        # change, and the lookup runs for every position every 2 seconds.
+        self._underlying_cache: dict[int, Contract] = {}
+
         # Day start/stop times (retained for API compatibility; no longer used for state)
         self._day_start_time: time | None = None
         self._day_stop_time: time | None = None
@@ -185,6 +224,43 @@ class IbkrWebapp:
         self._reconnect_attempt: int = 0
         self._next_reconnect_at: float = 0.0
         self._reconnecting: bool = False
+
+    def set_strategy_panel(self, provider) -> None:
+        """Show strategy-specific data on the page.
+
+        provider() is called on every update (about every 2 seconds) from the
+        main event loop, so it may read the strategy's state and ib_async
+        objects directly. It may be a plain or an async function. It returns a
+        dict, all keys optional, with display-ready values (strings are shown
+        as given, so the strategy controls formatting):
+
+            {
+              "header": [                      # chips in a strip under the title
+                {"label": "VIX", "value": "15.6", "tone": "neutral", "title": "tooltip"},
+              ],
+              "cards": [                       # cards above the positions table
+                {
+                  "id": "put-7400",            # stable id, keeps a card's detail open across updates
+                  "title": "PUT 7400/7350 · Dec 30",
+                  "tone": "good",
+                  "rows": [["To short", "67 pts · 1.6σ", "good"], ...],   # [label, value, tone?]
+                  "detail": {"columns": ["Leg", "Δ"], "rows": [["7400P", "-0.12"]]},
+                },
+              ],
+              "price_lines": [                 # horizontal lines on the chart
+                {"con_id": 123, "price": 7400.0, "label": "short", "color": "#ef5350",
+                 "style": "dashed", "in_view": True},
+              ],
+            }
+
+        tone is one of "good", "warn", "bad" or "neutral". A price line's con_id
+        may be the underlying itself or an option on it; lines are drawn on the
+        underlying's chart. style is "solid", "dashed" or "dotted". The chart's
+        price axis stretches to keep lines with in_view set on screen; other
+        lines show only when price comes near them. If provider() raises, the error is logged and the
+        panel shows it instead.
+        """
+        self._strategy_panel_provider = provider
 
     def _create_app(self) -> Flask:
         """Create and configure the Flask application."""
@@ -203,6 +279,8 @@ class IbkrWebapp:
                 trades=snapshot["trades"],
                 chart_contracts=snapshot["chart_contracts"],
                 account_summary=snapshot["account_summary"],
+                portfolio_greeks=snapshot["portfolio_greeks"],
+                strategy_panel=snapshot["strategy_panel"],
                 console_logs=snapshot["console_logs"],
                 last_updated=snapshot["last_updated"] or datetime.now().strftime("%H:%M:%S"),
             )
@@ -239,6 +317,15 @@ class IbkrWebapp:
                 data = list(self._breakevens.get(underlying_con_id, []))
             return jsonify(data)
 
+        @app.route("/price_lines/<int:underlying_con_id>")
+        def price_lines(underlying_con_id):
+            """All price lines for an underlying: breakevens, then the strategy's own."""
+            with self._bar_data_lock:
+                data = [dict(be, color="#2196F3", style="solid")
+                        for be in self._breakevens.get(underlying_con_id, [])]
+                data += self._strategy_lines.get(underlying_con_id, [])
+            return jsonify(data)
+
         return app
 
     # -------------------------------------------------------------------------
@@ -257,11 +344,14 @@ class IbkrWebapp:
         orders = await self._collect_orders()
         trades = await self._collect_trades()
         chart_contracts = await self._collect_chart_contracts_and_update_streams()
+        portfolio_greeks = self._collect_portfolio_greeks()
+        strategy_panel = await self._collect_strategy_panel()
 
         # Calculate breakevens for options positions (for chart price lines)
         await self._collect_breakevens()
 
-        self._data_store.update(state, positions, orders, trades, chart_contracts, account_summary)
+        self._data_store.update(state, positions, orders, trades, chart_contracts, account_summary,
+                                portfolio_greeks, strategy_panel)
 
     def _compute_state(self) -> str:
         """Compute current connection state."""
@@ -389,6 +479,8 @@ class IbkrWebapp:
         """
         if not isinstance(contract, (Option, FuturesOption)):
             return None
+        if contract.conId in self._underlying_cache:
+            return self._underlying_cache[contract.conId]
 
         try:
             details_list = await self.ib.reqContractDetailsAsync(contract)
@@ -410,7 +502,8 @@ class IbkrWebapp:
                 under_contract = Contract(conId=under_con_id)
 
             qualified = await self.ib.qualifyContractsAsync(under_contract)
-            if qualified:
+            if qualified and qualified[0] is not None:
+                self._underlying_cache[contract.conId] = qualified[0]
                 return qualified[0]
 
         except Exception as e:
@@ -617,6 +710,108 @@ class IbkrWebapp:
             log(LogTag.WARN, f"Error collecting breakevens for chart: {e}")
             traceback.print_exc()
 
+    def _option_greeks(self, con_id: int) -> dict | None:
+        """IB's model greeks for one option, per contract, from its streaming ticker.
+
+        The tickers are the ones the chart already streams for every position,
+        so this adds no market data lines. None until IB has sent the greeks,
+        and for anything that isn't an option.
+        """
+        ticker = self._bid_ask_tickers.get(con_id)
+        greeks = getattr(ticker, "modelGreeks", None) if ticker else None
+        if greeks is None:
+            return None
+        return {
+            "delta": _finite(greeks.delta),
+            "gamma": _finite(greeks.gamma),
+            "theta": _finite(greeks.theta),
+            "vega": _finite(greeks.vega),
+            "iv": _finite(greeks.impliedVol),
+            "und_price": _finite(greeks.undPrice),
+        }
+
+    def _collect_portfolio_greeks(self) -> list[dict]:
+        """Option greeks summed over all positions, one row per underlying symbol.
+
+        Each greek is scaled by position size and multiplier into dollars:
+        delta and gamma per 1 point move in the underlying, theta per day,
+        vega per 1 point of implied volatility. Positions without greeks yet
+        are left out and counted, so the totals can be read as partial.
+        """
+        totals: dict[str, dict] = {}
+        try:
+            for pos in self.ib.positions():
+                contract = pos.contract
+                if not isinstance(contract, (Option, FuturesOption)) or not pos.position:
+                    continue
+                row = totals.setdefault(contract.symbol, {
+                    "symbol": contract.symbol, "delta": 0.0, "gamma": 0.0,
+                    "theta": 0.0, "vega": 0.0, "legs": 0, "missing": 0,
+                })
+                row["legs"] += 1
+                greeks = self._option_greeks(contract.conId)
+                if not greeks or greeks["delta"] is None:
+                    row["missing"] += 1
+                    continue
+                size = pos.position * float(contract.multiplier or 1)
+                for k in ("delta", "gamma", "theta", "vega"):
+                    if greeks[k] is not None:
+                        row[k] += size * greeks[k]
+        except Exception as e:
+            log(LogTag.WARN, f"Error collecting portfolio greeks: {e}")
+        return list(totals.values())
+
+    async def _collect_strategy_panel(self) -> dict | None:
+        """Call the strategy's panel provider and resolve its chart price lines."""
+        if self._strategy_panel_provider is None:
+            return None
+        try:
+            panel = self._strategy_panel_provider()
+            if inspect.isawaitable(panel):
+                panel = await panel
+            panel = _json_safe(panel or {})
+        except Exception as e:
+            from datetime import timedelta
+            log(LogTag.WARN, f"Strategy panel failed: {e!r}", timeout=timedelta(minutes=5))
+            return {"error": f"Strategy panel failed: {e}"}
+
+        # Each line names an option or underlying; draw it on the underlying's chart.
+        lines_by_underlying: dict[int, list[dict]] = {}
+        for line in panel.get("price_lines") or []:
+            try:
+                if line.get("price") is None:
+                    continue
+                target = await self._chart_con_id_for(int(line["con_id"]))
+                if target:
+                    lines_by_underlying.setdefault(target, []).append({
+                        "price": line["price"],
+                        "label": line.get("label", ""),
+                        "color": line.get("color", "#adb5bd"),
+                        "style": line.get("style", "solid"),
+                        "in_view": bool(line.get("in_view", False)),
+                    })
+            except Exception as e:
+                from datetime import timedelta
+                log(LogTag.WARN, f"Skipping strategy price line {line}: {e!r}", timeout=timedelta(minutes=5))
+        with self._bar_data_lock:
+            self._strategy_lines = lines_by_underlying
+        return panel
+
+    async def _chart_con_id_for(self, con_id: int) -> int | None:
+        """The conId whose chart shows this contract: an option's underlying, else itself."""
+        contract = self._contract_cache.get(con_id)
+        if contract is None:
+            qualified = await self.ib.qualifyContractsAsync(Contract(conId=con_id))
+            if not qualified or qualified[0] is None:
+                return None
+            # Qualifying a bare Contract leaves it a plain Contract; recreate
+            # gives the specific class (FuturesOption, ...) the checks below need.
+            contract = self._contract_cache[con_id] = Contract.recreate(qualified[0])
+        if isinstance(contract, (Option, FuturesOption)):
+            underlying = await self._get_underlying_contract(contract)
+            return underlying.conId if underlying else None
+        return con_id
+
     async def _collect_positions(self) -> list[dict]:
         """Collect open positions with PnL and entry price."""
         positions = []
@@ -656,11 +851,13 @@ class IbkrWebapp:
                 # is_short determines if this is a credit (short) or debit (long) position
                 is_short = qty < 0
                 positions.append({
+                    "con_id": contract.conId,
                     "quantity": qty,
                     "description": description,
                     "avg_cost": avg_cost,
                     "is_credit": is_short,  # Short positions were opened with a credit
-                    "pnl": pnl,
+                    "pnl": _finite(pnl) or 0.0,
+                    "greeks": self._option_greeks(contract.conId),
                 })
         except Exception:
             pass  # Return empty list on error
